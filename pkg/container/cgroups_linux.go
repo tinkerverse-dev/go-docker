@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 const defaultCgroupRoot = "/sys/fs/cgroup"
@@ -31,10 +32,16 @@ func SetupCgroupV2(name string, limits CgroupLimits, pid int) (*CgroupHandle, er
 	if name == "" {
 		name = fmt.Sprintf("godocker-%d", pid)
 	}
-	// Best-effort enable controllers on root cgroup if kernel permits delegation.
-	for _, ctrl := range []string{"+memory", "+pids", "+cpu"} {
-		_ = writeCgroupControlFile(filepath.Join(defaultCgroupRoot, "cgroup.subtree_control"), ctrl)
+	// Per cgroups v2 "no internal processes" rule, only enable controllers on the
+	// root cgroup when root cgroup.procs is empty; enabling threaded controllers
+	// (+cpu/+pids) on a populated cgroup marks child directories "domain invalid"
+	// and causes writes to child cgroup.procs to fail with EOPNOTSUPP.
+	if procs, err := os.ReadFile(filepath.Join(defaultCgroupRoot, "cgroup.procs")); err == nil && len(strings.TrimSpace(string(procs))) == 0 {
+		for _, ctrl := range []string{"+memory", "+pids", "+cpu"} {
+			_ = writeCgroupControlFile(filepath.Join(defaultCgroupRoot, "cgroup.subtree_control"), ctrl)
+		}
 	}
+
 	cgPath := filepath.Join(defaultCgroupRoot, name)
 	if err := os.MkdirAll(cgPath, 0o755); err != nil {
 		return nil, fmt.Errorf("create cgroup %s: %w", cgPath, err)
@@ -73,10 +80,26 @@ func SetupCgroupV2(name string, limits CgroupLimits, pid int) (*CgroupHandle, er
 	return &CgroupHandle{Path: cgPath}, nil
 }
 
+// CleanupCgroupV2 removes the named cgroup v2 directory after all member processes exit.
+func CleanupCgroupV2(name string) error {
+	if name == "" {
+		return nil
+	}
+	err := os.Remove(filepath.Join(defaultCgroupRoot, name))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
 // Cleanup removes the cgroup directory after processes inside it have exited.
 func (h *CgroupHandle) Cleanup() error {
 	if h == nil || h.Path == "" {
 		return nil
 	}
-	return os.Remove(h.Path)
+	err := os.Remove(h.Path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
