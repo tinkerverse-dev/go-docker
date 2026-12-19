@@ -95,3 +95,31 @@ func TestExtractTarCorruptAndMissing(t *testing.T) {
 		t.Fatal("expected error for corrupt gzip archive")
 	}
 }
+
+func TestExtractTarRejectsTwoStepSymlinkChainEscape(t *testing.T) {
+	base := t.TempDir()
+	dest := filepath.Join(base, "rootfs")
+	archive := filepath.Join(base, "chain-escape.tar")
+
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatalf("create archive: %v", err)
+	}
+	tw := tar.NewWriter(f)
+	// Step 1: a/b -> .. (resolves to dest)
+	_ = tw.WriteHeader(&tar.Header{Name: "a/b", Typeflag: tar.TypeSymlink, Linkname: ".."})
+	// Step 2: a/b/c -> .. (through a/b would create dest/c -> .. outside dest!)
+	_ = tw.WriteHeader(&tar.Header{Name: "a/b/c", Typeflag: tar.TypeSymlink, Linkname: ".."})
+	body := []byte("escaped")
+	_ = tw.WriteHeader(&tar.Header{Name: "c/pwned.txt", Typeflag: tar.TypeReg, Size: int64(len(body)), Mode: 0o644})
+	_, _ = tw.Write(body)
+	_ = tw.Close()
+	_ = f.Close()
+
+	if err := ExtractTar(archive, dest); err == nil {
+		t.Fatal("expected two-step symlink chain escape to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(base, "pwned.txt")); !os.IsNotExist(err) {
+		t.Fatal("malicious archive wrote file outside destDir")
+	}
+}

@@ -13,7 +13,7 @@ import (
 )
 
 // ExtractTar unpacks a .tar or .tar.gz archive into destDir while blocking
-// directory traversal and escaping symlinks.
+// directory traversal, symlink-chain escapes, and hardlink escapes.
 func ExtractTar(archivePath, destDir string) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -27,6 +27,10 @@ func ExtractTar(archivePath, destDir string) error {
 	}
 	if err := os.MkdirAll(absDest, 0o755); err != nil {
 		return fmt.Errorf("mkdir dest: %w", err)
+	}
+	realDest, err := filepath.EvalSymlinks(absDest)
+	if err != nil {
+		return fmt.Errorf("resolve dest: %w", err)
 	}
 
 	br := bufio.NewReader(f)
@@ -51,16 +55,24 @@ func ExtractTar(archivePath, destDir string) error {
 			return fmt.Errorf("read tar header: %w", err)
 		}
 
-		target, err := safeJoin(absDest, hdr.Name)
+		target, err := safeJoin(realDest, hdr.Name)
 		if err != nil {
 			return err
 		}
-		if target == absDest {
+		if target == realDest {
 			continue
+		}
+
+		// Ensure no existing symlink along the parent path redirects outside realDest.
+		if err := ensureContainedAncestors(realDest, filepath.Dir(target)); err != nil {
+			return err
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			if err := ensureNoEscapingSymlink(realDest, target); err != nil {
+				return err
+			}
 			mode := os.FileMode(hdr.Mode) & 0o777
 			if mode == 0 {
 				mode = 0o755
@@ -71,6 +83,15 @@ func ExtractTar(archivePath, destDir string) error {
 		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
+			}
+			if err := verifyRealDirWithinBase(realDest, filepath.Dir(target)); err != nil {
+				return err
+			}
+			// Remove any pre-existing symlink at target so OpenFile cannot follow it.
+			if info, lerr := os.Lstat(target); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				if err := os.Remove(target); err != nil {
+					return err
+				}
 			}
 			mode := os.FileMode(hdr.Mode) & 0o777
 			if mode == 0 {
@@ -88,10 +109,14 @@ func ExtractTar(archivePath, destDir string) error {
 				return err
 			}
 		case tar.TypeSymlink:
-			if err := validateLinkTarget(absDest, target, hdr.Linkname); err != nil {
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			realParent, err := resolveDirWithinBase(realDest, filepath.Dir(target))
+			if err != nil {
+				return err
+			}
+			if err := validateLinkTarget(realDest, filepath.Join(realParent, filepath.Base(target)), hdr.Linkname); err != nil {
 				return err
 			}
 			_ = os.Remove(target)
@@ -99,11 +124,17 @@ func ExtractTar(archivePath, destDir string) error {
 				return err
 			}
 		case tar.TypeLink:
-			linkDest, err := safeJoin(absDest, hdr.Linkname)
+			linkDest, err := safeJoin(realDest, hdr.Linkname)
 			if err != nil {
 				return fmt.Errorf("hardlink escapes rootfs: %w", err)
 			}
+			if err := ensureContainedAncestors(realDest, linkDest); err != nil {
+				return fmt.Errorf("hardlink escapes rootfs: %w", err)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := verifyRealDirWithinBase(realDest, filepath.Dir(target)); err != nil {
 				return err
 			}
 			_ = os.Remove(target)
@@ -193,6 +224,14 @@ func CreateTar(srcDir, archivePath string, gzipped bool) error {
 	return nil
 }
 
+func isWithinBase(base, candidate string) bool {
+	rel, err := filepath.Rel(base, candidate)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
 func safeJoin(base, entryName string) (string, error) {
 	cleaned := strings.TrimPrefix(filepath.ToSlash(entryName), "/")
 	if cleaned == "" || cleaned == "." {
@@ -204,21 +243,83 @@ func safeJoin(base, entryName string) (string, error) {
 		}
 	}
 	target := filepath.Join(base, filepath.FromSlash(cleaned))
-	rel, err := filepath.Rel(base, target)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if !isWithinBase(base, target) {
 		return "", fmt.Errorf("archive entry %q escapes rootfs", entryName)
 	}
 	return target, nil
 }
 
-func validateLinkTarget(base, linkPath, linkTarget string) error {
+func ensureContainedAncestors(realBase, path string) error {
+	rel, err := filepath.Rel(realBase, path)
+	if err != nil || !isWithinBase(realBase, path) {
+		return fmt.Errorf("path %q escapes rootfs", path)
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := realBase
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if _, err := os.Lstat(cur); err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return err
+		}
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err != nil {
+			return err
+		}
+		if !isWithinBase(realBase, resolved) {
+			return fmt.Errorf("symlink component %q resolves outside rootfs", cur)
+		}
+	}
+	return nil
+}
+
+func ensureNoEscapingSymlink(realBase, target string) error {
+	info, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(target)
+		if err != nil || !isWithinBase(realBase, resolved) {
+			return fmt.Errorf("existing symlink %q escapes rootfs", target)
+		}
+	}
+	return nil
+}
+
+func resolveDirWithinBase(realBase, dir string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	if !isWithinBase(realBase, resolved) {
+		return "", fmt.Errorf("resolved parent %q escapes rootfs", dir)
+	}
+	return resolved, nil
+}
+
+func verifyRealDirWithinBase(realBase, dir string) error {
+	_, err := resolveDirWithinBase(realBase, dir)
+	return err
+}
+
+func validateLinkTarget(realBase, realLinkPath, linkTarget string) error {
 	if filepath.IsAbs(linkTarget) {
 		return fmt.Errorf("absolute symlink target %q escapes rootfs", linkTarget)
 	}
-	resolved := filepath.Clean(filepath.Join(filepath.Dir(linkPath), linkTarget))
-	rel, err := filepath.Rel(base, resolved)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("symlink %q -> %q escapes rootfs", linkPath, linkTarget)
+	resolved := filepath.Clean(filepath.Join(filepath.Dir(realLinkPath), linkTarget))
+	if !isWithinBase(realBase, resolved) {
+		return fmt.Errorf("symlink %q -> %q escapes rootfs", realLinkPath, linkTarget)
 	}
 	return nil
 }

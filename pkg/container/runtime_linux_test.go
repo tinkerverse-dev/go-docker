@@ -123,3 +123,34 @@ func TestLinuxExitCodePropagation(t *testing.T) {
 		t.Fatalf("expected exit code 42, got %d", code)
 	}
 }
+
+func TestLinuxBindMountRejectsSymlinkEscapeInRootfs(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("skipping live Linux bind-mount test without root/CAP_SYS_ADMIN")
+	}
+	rootDir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(rootDir, "escape")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	hostVol := t.TempDir()
+
+	if _, err := resolveContainedMountTarget(rootDir, "/escape/mnt"); err == nil {
+		t.Fatal("expected symlink escaping rootfs to be rejected")
+	}
+
+	var out, errBuf bytes.Buffer
+	cfg := Config{
+		Hostname: "escape-check",
+		Rootfs:   rootDir,
+		Mounts:   []VolumeMount{{HostPath: hostVol, ContainerPath: "/escape/mnt", ReadOnly: true}},
+		Command:  []string{"/bin/true"},
+	}
+	code, _ := Run(cfg, &out, &errBuf)
+	if code == 0 {
+		t.Fatalf("expected container launch to fail when mount target escapes rootfs")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "mnt")); !os.IsNotExist(err) {
+		t.Fatal("bind mount created directory outside rootfs via symlink")
+	}
+}

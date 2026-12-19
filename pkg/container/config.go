@@ -144,8 +144,16 @@ func (c Config) Validate() error {
 	if len(c.Command) == 0 || strings.TrimSpace(c.Command[0]) == "" {
 		return errors.New("container command cannot be empty")
 	}
-	if strings.Contains(c.Name, "/") || strings.Contains(c.Name, "\\") || strings.Contains(c.Name, "..") {
-		return fmt.Errorf("invalid container name %q", c.Name)
+	if c.Name != "" {
+		if c.Name == "." || strings.Contains(c.Name, "/") || strings.Contains(c.Name, "\\") || strings.Contains(c.Name, "..") {
+			return fmt.Errorf("invalid container name %q", c.Name)
+		}
+		for _, r := range c.Name {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+				continue
+			}
+			return fmt.Errorf("invalid character %q in container name %q", r, c.Name)
+		}
 	}
 	if len(c.Hostname) > 64 || strings.ContainsAny(c.Hostname, " \t\r\n\x00") {
 		return fmt.Errorf("invalid hostname %q", c.Hostname)

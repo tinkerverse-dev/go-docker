@@ -79,6 +79,8 @@ func TestConfigValidationRejectsBadInput(t *testing.T) {
 		{Command: []string{"   "}},
 		{Name: "../escape", Command: []string{"/bin/true"}},
 		{Name: "a/b", Command: []string{"/bin/true"}},
+		{Name: ".", Command: []string{"/bin/true"}},
+		{Name: "bad name", Command: []string{"/bin/true"}},
 		{Hostname: "bad host", Command: []string{"/bin/true"}},
 		{Rootfs: "/a", RootfsTar: "/b.tar", Command: []string{"/bin/true"}},
 		{WorkDir: "relative/dir", Command: []string{"/bin/true"}},

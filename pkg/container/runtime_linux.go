@@ -177,6 +177,44 @@ func Run(cfg Config, stdout, stderr io.Writer) (int, error) {
 	return exitCode, retErr
 }
 
+func resolveContainedMountTarget(rootfsDir, containerPath string) (string, error) {
+	realRoot, err := filepath.EvalSymlinks(rootfsDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve rootfs %s: %w", rootfsDir, err)
+	}
+	relPath := strings.TrimPrefix(filepath.Clean(containerPath), "/")
+	cur := realRoot
+	if relPath != "" && relPath != "." {
+		for _, part := range strings.Split(relPath, "/") {
+			if part == "" || part == "." {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			if _, err := os.Lstat(cur); err != nil {
+				if os.IsNotExist(err) {
+					// Remaining suffix does not exist yet; safe since cur is inside realRoot.
+					continue
+				}
+				return "", err
+			}
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", fmt.Errorf("mount target %s symlink error: %w", containerPath, err)
+			}
+			rel, err := filepath.Rel(realRoot, resolved)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return "", fmt.Errorf("mount target %s escapes rootfs via symlink", containerPath)
+			}
+			cur = resolved
+		}
+	}
+	rel, err := filepath.Rel(realRoot, cur)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("mount target %s escapes rootfs", containerPath)
+	}
+	return cur, nil
+}
+
 func applyBindMounts(rootfsDir string, mounts []VolumeMount) error {
 	for _, m := range mounts {
 		hostInfo, err := os.Stat(m.HostPath)
@@ -185,7 +223,11 @@ func applyBindMounts(rootfsDir string, mounts []VolumeMount) error {
 		}
 		target := m.ContainerPath
 		if rootfsDir != "" {
-			target = filepath.Join(rootfsDir, strings.TrimPrefix(m.ContainerPath, "/"))
+			resolvedTarget, err := resolveContainedMountTarget(rootfsDir, m.ContainerPath)
+			if err != nil {
+				return err
+			}
+			target = resolvedTarget
 		}
 		if hostInfo.IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
