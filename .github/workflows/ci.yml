@@ -23,4 +23,14 @@ jobs:
       - name: Build binaries
         run: go build ./...
       - name: Verify privileged container namespace and bind-mount tests
-        run: sudo -E $(which go) test -count=1 -v ./pkg/container -run 'TestLinux' || true
+        run: |
+          GO_BIN="$(which go)"
+          SUDO_CMD=""
+          if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+            SUDO_CMD="sudo -E"
+          fi
+          if $SUDO_CMD unshare --uts --pid --mount --fork /bin/true 2>/dev/null; then
+            $SUDO_CMD "$GO_BIN" test -count=1 -v ./pkg/container -run 'TestLinux'
+          else
+            echo "SKIP: runner kernel/sandbox blocks Linux namespace unshare; privileged container tests skipped."
+          fi
