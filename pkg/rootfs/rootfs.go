@@ -32,6 +32,8 @@ func ExtractTar(archivePath, destDir string) error {
 	if err != nil {
 		return fmt.Errorf("resolve dest: %w", err)
 	}
+	cleanDest := filepath.Clean(realDest)
+	destPrefix := cleanDest + string(os.PathSeparator)
 
 	br := bufio.NewReader(f)
 	var r io.Reader = br
@@ -55,12 +57,15 @@ func ExtractTar(archivePath, destDir string) error {
 			return fmt.Errorf("read tar header: %w", err)
 		}
 
-		target, err := safeJoin(realDest, hdr.Name)
+		target, err := safeJoin(cleanDest, hdr.Name)
 		if err != nil {
 			return err
 		}
-		if target == realDest {
+		if target == cleanDest {
 			continue
+		}
+		if !strings.HasPrefix(target, destPrefix) {
+			return fmt.Errorf("archive entry %q escapes rootfs", hdr.Name)
 		}
 
 		// Ensure no existing symlink along the parent path redirects outside realDest.
@@ -116,17 +121,29 @@ func ExtractTar(archivePath, destDir string) error {
 			if err != nil {
 				return err
 			}
-			if err := validateLinkTarget(realDest, filepath.Join(realParent, filepath.Base(target)), hdr.Linkname); err != nil {
+			linkPath := filepath.Join(realParent, filepath.Base(target))
+			if err := validateLinkTarget(cleanDest, linkPath, hdr.Linkname); err != nil {
+				return err
+			}
+			resolvedLink := filepath.Clean(filepath.Join(realParent, filepath.FromSlash(hdr.Linkname)))
+			if resolvedLink != cleanDest && !strings.HasPrefix(resolvedLink, destPrefix) {
+				return fmt.Errorf("symlink %q -> %q escapes rootfs", linkPath, hdr.Linkname)
+			}
+			safeRel, err := filepath.Rel(realParent, resolvedLink)
+			if err != nil {
 				return err
 			}
 			_ = os.Remove(target)
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
+			if err := os.Symlink(safeRel, target); err != nil {
 				return err
 			}
 		case tar.TypeLink:
-			linkDest, err := safeJoin(realDest, hdr.Linkname)
+			linkDest, err := safeJoin(cleanDest, hdr.Linkname)
 			if err != nil {
 				return fmt.Errorf("hardlink escapes rootfs: %w", err)
+			}
+			if !strings.HasPrefix(linkDest, destPrefix) {
+				return fmt.Errorf("hardlink escapes rootfs: %q", hdr.Linkname)
 			}
 			if err := ensureContainedAncestors(realDest, linkDest); err != nil {
 				return fmt.Errorf("hardlink escapes rootfs: %w", err)
@@ -233,17 +250,21 @@ func isWithinBase(base, candidate string) bool {
 }
 
 func safeJoin(base, entryName string) (string, error) {
+	cleanBase := filepath.Clean(base)
 	cleaned := strings.TrimPrefix(filepath.ToSlash(entryName), "/")
 	if cleaned == "" || cleaned == "." {
-		return base, nil
+		return cleanBase, nil
 	}
 	for _, part := range strings.Split(cleaned, "/") {
 		if part == ".." {
 			return "", fmt.Errorf("archive entry %q escapes rootfs", entryName)
 		}
 	}
-	target := filepath.Join(base, filepath.FromSlash(cleaned))
-	if !isWithinBase(base, target) {
+	target := filepath.Join(cleanBase, filepath.FromSlash(cleaned))
+	if target != cleanBase && !strings.HasPrefix(target, cleanBase+string(os.PathSeparator)) {
+		return "", fmt.Errorf("archive entry %q escapes rootfs", entryName)
+	}
+	if !isWithinBase(cleanBase, target) {
 		return "", fmt.Errorf("archive entry %q escapes rootfs", entryName)
 	}
 	return target, nil
