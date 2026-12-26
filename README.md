@@ -1,5 +1,8 @@
 # go-docker
 
+[![CI](https://github.com/tinkerverse-dev/go-docker/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/go-docker/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A Linux container runtime written in pure Go (zero external modules) using direct `syscall` namespace isolation (`UTS`, `PID`, `MNT`, `IPC`), cgroups v2 resource controls (`memory.max`, `pids.max`, `cpu.max`), read-write and read-only bind mounts, tar/tar.gz rootfs extraction with path-traversal guards, and local `ps`/`logs`/`rm` state tracking.
 
 ## Architecture
